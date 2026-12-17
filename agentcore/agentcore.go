@@ -123,6 +123,12 @@ type Options struct {
 	// or "deepseek" (DeepSeek's server-side search). Empty defaults to "ddgs".
 	// Keenable is opt-in only — it is never selected by an empty backend.
 	WebSearchBackend string
+	// WebSearchFallbackBackends names additional backends tried in order when the
+	// selected one fails (rate limited, refused, down) or comes back empty while
+	// another source might have hits. Same backend names as WebSearchBackend; a
+	// name that cannot be built (unknown, or a keyed backend with no key) is
+	// skipped rather than dropping the tool.
+	WebSearchFallbackBackends []string
 	// BraveSearchAPIKey authenticates the "brave-free" backend. Required only when
 	// WebSearchBackend == "brave-free".
 	BraveSearchAPIKey string
@@ -324,7 +330,7 @@ func NewSession(opts Options) *Session {
 		// A misconfigured backend (unknown name, or brave-free without a key)
 		// drops the tool rather than failing the whole session — the rest of the
 		// agent stays usable and the missing tool surfaces the misconfig.
-		if ws, err := tool.NewWebSearch(tool.WebSearchConfig{Backend: opts.WebSearchBackend, BraveAPIKey: opts.BraveSearchAPIKey, TavilyAPIKey: opts.TavilySearchAPIKey, KeenableAPIKey: opts.KeenableSearchAPIKey, KeenableTitle: opts.KeenableSearchTitle, DeepSeekBaseURL: opts.DeepSeekSearchBaseURL, DeepSeekAPIKey: opts.DeepSeekSearchAPIKey, DeepSeekModel: opts.DeepSeekSearchModel, Proxy: opts.WebSearchProxy, CACert: opts.WebSearchCACert, InsecureTLS: opts.WebSearchInsecureTLS}); err == nil {
+		if ws, err := tool.NewWebSearch(tool.WebSearchConfig{Backend: opts.WebSearchBackend, FallbackBackends: opts.WebSearchFallbackBackends, BraveAPIKey: opts.BraveSearchAPIKey, TavilyAPIKey: opts.TavilySearchAPIKey, KeenableAPIKey: opts.KeenableSearchAPIKey, KeenableTitle: opts.KeenableSearchTitle, DeepSeekBaseURL: opts.DeepSeekSearchBaseURL, DeepSeekAPIKey: opts.DeepSeekSearchAPIKey, DeepSeekModel: opts.DeepSeekSearchModel, Proxy: opts.WebSearchProxy, CACert: opts.WebSearchCACert, InsecureTLS: opts.WebSearchInsecureTLS}); err == nil {
 			tools = append(tools, ws)
 		}
 	}

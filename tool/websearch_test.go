@@ -2,11 +2,14 @@ package tool
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNewWebSearchConfig(t *testing.T) {
@@ -365,5 +368,417 @@ func TestParseDeepSeekStreamLimitAndErrors(t *testing.T) {
 	// An empty but well-formed stream is "no results", not a failure.
 	if res, err := parseDeepSeekStream(strings.NewReader("data: [DONE]\n\n"), 5); err != nil || len(res) != 0 {
 		t.Fatalf("empty stream should yield no results and no error, got %v / %v", res, err)
+	}
+}
+
+// ─── search resilience: retry, chain, cache, throttle ────────────────────────
+
+// scriptedProvider replays one outcome per call, so a test can say "fail, fail,
+// hit" without standing up an HTTP server.
+type scriptedProvider struct {
+	name string
+	out  []struct {
+		results []SearchResult
+		err     error
+	}
+	calls int
+}
+
+func (p *scriptedProvider) Name() string { return p.name }
+
+func (p *scriptedProvider) Search(_ context.Context, _ string, _ int) ([]SearchResult, error) {
+	i := p.calls
+	p.calls++
+	if i >= len(p.out) {
+		i = len(p.out) - 1
+	}
+	return p.out[i].results, p.out[i].err
+}
+
+// fastSleep replaces searchSleep for one test and records the waits it was asked
+// for, so retry policy can be asserted without spending seconds.
+func fastSleep(t *testing.T) *[]time.Duration {
+	t.Helper()
+	var slept []time.Duration
+	old := searchSleep
+	searchSleep = func(_ context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		return nil
+	}
+	t.Cleanup(func() { searchSleep = old })
+	return &slept
+}
+
+const ddgsPageWithOneHit = `<html><body><div class="result">
+<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa">Hit</a>
+<a class="result__snippet">Snippet.</a></div></body></html>`
+
+func TestDDGSRetriesRateLimitThenSucceeds(t *testing.T) {
+	fastSleep(t)
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		if hits < 3 {
+			w.WriteHeader(http.StatusAccepted) // DuckDuckGo's throttle
+			return
+		}
+		_, _ = w.Write([]byte(ddgsPageWithOneHit))
+	}))
+	defer srv.Close()
+
+	p := &ddgsProvider{client: srv.Client(), endpoint: srv.URL, gate: &searchGate{}}
+	res, err := p.Search(context.Background(), "q", 5)
+	if err != nil {
+		t.Fatalf("Search after retries: %v", err)
+	}
+	if len(res) != 1 || res[0].URL != "https://example.com/a" {
+		t.Fatalf("want the hit from the third attempt, got %+v", res)
+	}
+	if hits != 3 {
+		t.Errorf("want 3 attempts, got %d", hits)
+	}
+}
+
+func TestDDGSRetriesForbiddenAsThrottle(t *testing.T) {
+	// Past the IP's budget DuckDuckGo answers a 403 HTML error page rather than a
+	// 429; that must be retried like a throttle, not failed on the first try.
+	fastSleep(t)
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		if hits == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("If this persists, please email us"))
+			return
+		}
+		_, _ = w.Write([]byte(ddgsPageWithOneHit))
+	}))
+	defer srv.Close()
+
+	p := &ddgsProvider{client: srv.Client(), endpoint: srv.URL, gate: &searchGate{}}
+	res, err := p.Search(context.Background(), "q", 5)
+	if err != nil || len(res) != 1 {
+		t.Fatalf("want a hit after the 403 retry, got %+v / %v", res, err)
+	}
+	if hits != 2 {
+		t.Errorf("want 2 attempts, got %d", hits)
+	}
+}
+
+func TestDDGSGivesUpAfterAttempts(t *testing.T) {
+	slept := fastSleep(t)
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.Header().Set("Retry-After", "3")
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	p := &ddgsProvider{client: srv.Client(), endpoint: srv.URL, gate: &searchGate{}}
+	_, err := p.Search(context.Background(), "q", 5)
+	if err == nil || !strings.Contains(err.Error(), "rate-limiting (HTTP 202)") {
+		t.Fatalf("want a rate-limit error, got %v", err)
+	}
+	if hits != ddgsAttempts {
+		t.Errorf("want %d attempts, got %d", ddgsAttempts, hits)
+	}
+	// The server's Retry-After must be honored when it exceeds the default backoff.
+	if len(*slept) != ddgsAttempts-1 {
+		t.Fatalf("want %d waits between attempts, got %d", ddgsAttempts-1, len(*slept))
+	}
+	for _, d := range *slept {
+		if d != 3*time.Second {
+			t.Errorf("Retry-After: 3 should have produced a 3s wait, got %s", d)
+		}
+	}
+}
+
+func TestDDGSZeroResultsIsNotAFailure(t *testing.T) {
+	// A 200 carrying DuckDuckGo's error page parses to zero results. It is
+	// retried, and if it persists the search is reported as empty, not broken.
+	fastSleep(t)
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		_, _ = w.Write([]byte("<html><body>If this persists, please email us.</body></html>"))
+	}))
+	defer srv.Close()
+
+	p := &ddgsProvider{client: srv.Client(), endpoint: srv.URL, gate: &searchGate{}}
+	res, err := p.Search(context.Background(), "q", 5)
+	if err != nil {
+		t.Fatalf("empty results should not error: %v", err)
+	}
+	if len(res) != 0 {
+		t.Fatalf("want no results, got %+v", res)
+	}
+	if hits != ddgsAttempts {
+		t.Errorf("an empty 200 should be retried: hits=%d", hits)
+	}
+}
+
+func TestChainFallsBackWhenPrimaryFails(t *testing.T) {
+	primary := &scriptedProvider{name: "ddgs", out: []struct {
+		results []SearchResult
+		err     error
+	}{{err: errors.New("DuckDuckGo is rate-limiting (HTTP 202)")}}}
+	fallback := &scriptedProvider{name: "keenable", out: []struct {
+		results []SearchResult
+		err     error
+	}{{results: []SearchResult{{Title: "T", URL: "https://a.example", Position: 1}}}}}
+
+	c := &chainProvider{providers: []searchProvider{primary, fallback}}
+	res, served, err := c.searchNamed(context.Background(), "q", 5)
+	if err != nil {
+		t.Fatalf("chain should not fail while a fallback works: %v", err)
+	}
+	if len(res) != 1 || served != "keenable" {
+		t.Fatalf("want the fallback's hit, served=keenable; got %+v served=%q", res, served)
+	}
+	if primary.calls != 1 || fallback.calls != 1 {
+		t.Errorf("each provider should be tried once: primary=%d fallback=%d", primary.calls, fallback.calls)
+	}
+}
+
+func TestChainTreatsEmptyAnswerAsMissNotError(t *testing.T) {
+	primary := &scriptedProvider{name: "ddgs", out: []struct {
+		results []SearchResult
+		err     error
+	}{{}}} // answers with nothing, no error
+	fallback := &scriptedProvider{name: "keenable", out: []struct {
+		results []SearchResult
+		err     error
+	}{{results: []SearchResult{{Title: "T", URL: "https://a.example", Position: 1}}}}}
+
+	c := &chainProvider{providers: []searchProvider{primary, fallback}}
+	res, served, err := c.searchNamed(context.Background(), "q", 5)
+	if err != nil || len(res) != 1 || served != "keenable" {
+		t.Fatalf("an empty primary should fall through, got %+v served=%q err=%v", res, served, err)
+	}
+}
+
+func TestChainEmptyEverywhereIsNoResults(t *testing.T) {
+	empty := func(name string) *scriptedProvider {
+		return &scriptedProvider{name: name, out: []struct {
+			results []SearchResult
+			err     error
+		}{{}}}
+	}
+	c := &chainProvider{providers: []searchProvider{empty("ddgs"), empty("keenable")}}
+	res, _, err := c.searchNamed(context.Background(), "q", 5)
+	if err != nil {
+		t.Fatalf("all-empty is not an error: %v", err)
+	}
+	if len(res) != 0 {
+		t.Fatalf("want no results, got %+v", res)
+	}
+}
+
+func TestChainReportsEverySourceFailing(t *testing.T) {
+	boom := func(name string) *scriptedProvider {
+		return &scriptedProvider{name: name, out: []struct {
+			results []SearchResult
+			err     error
+		}{{err: errors.New("boom")}}}
+	}
+	c := &chainProvider{providers: []searchProvider{boom("ddgs"), boom("keenable")}}
+	_, err := c.Search(context.Background(), "q", 5)
+	if err == nil {
+		t.Fatal("expected an error when every source failed")
+	}
+	if !strings.Contains(err.Error(), "ddgs: boom") || !strings.Contains(err.Error(), "keenable: boom") {
+		t.Errorf("error should name every source: %v", err)
+	}
+}
+
+func TestNewSearchProviderBuildsChain(t *testing.T) {
+	cfg := WebSearchConfig{Backend: "ddgs", FallbackBackends: []string{"keenable"}}
+	prov, err := newSearchProvider(cfg)
+	if err != nil {
+		t.Fatalf("chain config should build: %v", err)
+	}
+	c, ok := prov.(*chainProvider)
+	if !ok {
+		t.Fatalf("want *chainProvider, got %T", prov)
+	}
+	if len(c.providers) != 2 || c.providers[0].Name() != "ddgs" || c.providers[1].Name() != "keenable" {
+		t.Fatalf("unexpected chain: %v", names(c.providers))
+	}
+	if c.Name() != "ddgs" {
+		t.Errorf("chain Name must report the configured backend, got %q", c.Name())
+	}
+
+	// Unknown and keyless-missing fallbacks are skipped, never fatal (and when
+	// nothing is left the primary comes back bare).
+	for _, fb := range []string{"brave-free", "nope"} {
+		prov, err := newSearchProvider(WebSearchConfig{Backend: "ddgs", FallbackBackends: []string{fb, "ddgs"}})
+		if err != nil {
+			t.Fatalf("fallback %q must not fail the build: %v", fb, err)
+		}
+		if prov.Name() != "ddgs" {
+			t.Errorf("fallback %q: the chain should still report ddgs, got %q", fb, prov.Name())
+		}
+		if c, ok := prov.(*chainProvider); ok && len(c.providers) != 1 {
+			t.Errorf("fallback %q should have been skipped, chain=%v", fb, names(c.providers))
+		}
+	}
+
+	// No fallbacks: the primary is returned bare, so type assertions keep working.
+	bare, err := newSearchProvider(WebSearchConfig{Backend: "keenable"})
+	if err != nil {
+		t.Fatalf("bare keenable: %v", err)
+	}
+	if _, ok := bare.(*keenableProvider); !ok {
+		t.Fatalf("want *keenableProvider, got %T", bare)
+	}
+}
+
+func names(ps []searchProvider) []string {
+	out := make([]string, 0, len(ps))
+	for _, p := range ps {
+		out = append(out, p.Name())
+	}
+	return out
+}
+
+func TestWebSearchCachesRepeatedQuery(t *testing.T) {
+	webSearchCache = &searchCache{ttl: time.Minute, max: 8, items: map[string]searchCacheItem{}}
+	t.Cleanup(func() {
+		webSearchCache = &searchCache{ttl: 10 * time.Minute, max: 256, items: map[string]searchCacheItem{}}
+	})
+	prov := &scriptedProvider{name: "ddgs", out: []struct {
+		results []SearchResult
+		err     error
+	}{{results: []SearchResult{{Title: "T", URL: "https://a.example", Position: 1}}}}}
+	run := webSearchRunner(prov)
+	in := json.RawMessage(`{"query":"same question","limit":3}`)
+
+	first, err := run(context.Background(), in, nil)
+	if err != nil || first.IsError {
+		t.Fatalf("first search: %v / %+v", err, first)
+	}
+	second, err := run(context.Background(), in, nil)
+	if err != nil || second.IsError {
+		t.Fatalf("cached search: %v / %+v", err, second)
+	}
+	if prov.calls != 1 {
+		t.Errorf("a repeated query should come from cache: provider calls=%d", prov.calls)
+	}
+	if !strings.Contains(second.Flatten(), `"cached": true`) {
+		t.Errorf("cached replay should be marked in the output: %s", second.Flatten())
+	}
+	// A different query is a different cache entry.
+	if _, _ = run(context.Background(), json.RawMessage(`{"query":"other question","limit":3}`), nil); prov.calls != 2 {
+		t.Errorf("a different query must not be served from cache: provider calls=%d", prov.calls)
+	}
+}
+
+func TestWebSearchOutputNamesFallbackSource(t *testing.T) {
+	webSearchCache = &searchCache{ttl: time.Minute, max: 8, items: map[string]searchCacheItem{}}
+	primary := &scriptedProvider{name: "ddgs", out: []struct {
+		results []SearchResult
+		err     error
+	}{{err: errors.New("throttled")}}}
+	fallback := &scriptedProvider{name: "keenable", out: []struct {
+		results []SearchResult
+		err     error
+	}{{results: []SearchResult{{Title: "T", URL: "https://a.example", Position: 1}}}}}
+	run := webSearchRunner(&chainProvider{providers: []searchProvider{primary, fallback}})
+
+	res, err := run(context.Background(), json.RawMessage(`{"query":"q"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("search: %v / %+v", err, res)
+	}
+	out := res.Flatten()
+	if !strings.Contains(out, `"backend": "keenable"`) {
+		t.Errorf("output should name the source that answered: %s", out)
+	}
+	if !strings.Contains(out, `"configured_backend": "ddgs"`) {
+		t.Errorf("output should name the configured backend when a fallback served it: %s", out)
+	}
+}
+
+func TestSearchGateSpacesRequests(t *testing.T) {
+	slept := fastSleep(t)
+	g := &searchGate{gap: 500 * time.Millisecond}
+	for i := 0; i < 3; i++ {
+		if err := g.wait(context.Background()); err != nil {
+			t.Fatalf("wait: %v", err)
+		}
+	}
+	// The first request goes straight out; the next two wait out the gap.
+	if len(*slept) != 2 {
+		t.Fatalf("want 2 waits for 3 requests, got %d (%v)", len(*slept), *slept)
+	}
+}
+
+func TestSearchCacheEvictsAndExpires(t *testing.T) {
+	c := &searchCache{ttl: 30 * time.Millisecond, max: 2, items: map[string]searchCacheItem{}}
+	hit := []SearchResult{{URL: "https://a.example"}}
+	c.put("a", hit, "ddgs")
+	c.put("b", hit, "ddgs")
+	if _, _, ok := c.get("a"); !ok {
+		t.Fatal("a should be cached")
+	}
+	c.put("c", hit, "ddgs") // evicts the oldest entry
+	if _, _, ok := c.get("a"); ok {
+		t.Error("the oldest entry should have been evicted")
+	}
+	if _, _, ok := c.get("c"); !ok {
+		t.Error("c should be cached")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if _, _, ok := c.get("c"); ok {
+		t.Error("an expired entry should not be served")
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	if got := parseRetryAfter("17"); got != 17*time.Second {
+		t.Errorf("delta-seconds: got %s", got)
+	}
+	if got := parseRetryAfter(""); got != 0 {
+		t.Errorf("empty: got %s", got)
+	}
+	if got := parseRetryAfter("soon"); got != 0 {
+		t.Errorf("junk: got %s", got)
+	}
+	if got := parseRetryAfter("-5"); got != 0 {
+		t.Errorf("negative: got %s", got)
+	}
+	past := time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat)
+	if got := parseRetryAfter(past); got != 0 {
+		t.Errorf("a past HTTP date should be 0, got %s", got)
+	}
+	future := time.Now().Add(9 * time.Second).UTC().Format(http.TimeFormat)
+	if got := parseRetryAfter(future); got < 7*time.Second || got > 10*time.Second {
+		t.Errorf("future HTTP date: got %s", got)
+	}
+}
+
+func TestDDGSRequestIsGET(t *testing.T) {
+	// DuckDuckGo answers a POST from a non-browser client with HTTP 202 nearly
+	// every time (measured end to end), so the provider must issue a GET with the
+	// query in the URL.
+	var method, rawQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method, rawQuery = r.Method, r.URL.RawQuery
+		_, _ = w.Write([]byte(ddgsPageWithOneHit))
+	}))
+	defer srv.Close()
+
+	p := &ddgsProvider{client: srv.Client(), endpoint: srv.URL, gate: &searchGate{}}
+	if _, err := p.Search(context.Background(), "cve 2026", 3); err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if method != http.MethodGet {
+		t.Errorf("ddgs must use GET, got %s", method)
+	}
+	if !strings.Contains(rawQuery, "q=cve+2026") {
+		t.Errorf("the query must ride the URL, got %q", rawQuery)
+	}
+	if !strings.Contains(rawQuery, "kl=wt-wt") {
+		t.Errorf("the region hint should still be sent, got %q", rawQuery)
 	}
 }

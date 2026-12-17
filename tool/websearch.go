@@ -4,11 +4,15 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/norma/permission"
@@ -39,6 +43,15 @@ type WebSearchConfig struct {
 	// public endpoint, or keyed via KeenableAPIKey), or "deepseek" (DeepSeek's
 	// server-side web search, needs DeepSeek*). Empty defaults to "ddgs".
 	Backend string
+	// FallbackBackends names further backends tried, in order, when the primary
+	// one fails (rate limited, refused, down) or answers with nothing while
+	// another source might have hits. Every search backend behind a free tier is
+	// best-effort and the keyless ones rate-limit by IP, so one source turning
+	// into an error should cost the agent nothing while another is configured.
+	// A name that cannot be built (unknown, or a keyed backend with no key) is
+	// skipped rather than failing the tool; the keys/titles for the fallbacks come
+	// from the same fields below, so the same credentials apply to both.
+	FallbackBackends []string
 	// BraveAPIKey authenticates the "brave-free" backend. Required (and only
 	// used) when Backend == "brave-free".
 	BraveAPIKey string
@@ -107,11 +120,42 @@ func NewWebSearch(cfg WebSearchConfig) (CoreTool, error) {
 	}), nil
 }
 
-// newSearchProvider builds the search backend for cfg (shared by NewWebSearch and
-// WebSearchProbe). One http.Client honors the proxy / TLS config. Returns an error
-// on an unknown backend, or brave-free without a key.
+// newSearchProvider builds the configured backend plus, when
+// cfg.FallbackBackends is non-empty, the backends to fall back on (shared by
+// NewWebSearch and WebSearchProbe). With no fallbacks the primary is returned
+// bare, so a caller that type-asserts the concrete provider keeps working.
 func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
-	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
+	primary, err := buildSearchProvider(cfg, cfg.Backend)
+	if err != nil {
+		return nil, err
+	}
+	chain := []searchProvider{primary}
+	seen := map[string]bool{primary.Name(): true}
+	for _, name := range cfg.FallbackBackends {
+		fb, err := buildSearchProvider(cfg, name)
+		if err != nil {
+			// A fallback that cannot be built is skipped, never fatal: the list
+			// widens the odds, it is not a requirement.
+			log.Printf("[web_search] fallback backend %q skipped: %v", name, err)
+			continue
+		}
+		if seen[fb.Name()] {
+			continue
+		}
+		seen[fb.Name()] = true
+		chain = append(chain, fb)
+	}
+	if len(chain) == 1 {
+		return primary, nil
+	}
+	return &chainProvider{providers: chain}, nil
+}
+
+// buildSearchProvider constructs the provider named backend ("" = ddgs). One
+// http.Client honors the proxy / TLS config. Returns an error on an unknown
+// backend, or a keyed backend without its key.
+func buildSearchProvider(cfg WebSearchConfig, backend string) (searchProvider, error) {
+	backend = strings.ToLower(strings.TrimSpace(backend))
 	if backend == "" {
 		backend = "ddgs"
 	}
@@ -181,6 +225,64 @@ func WebSearchProbe(ctx context.Context, cfg WebSearchConfig, query string, limi
 	return prov.Search(ctx, query, limit)
 }
 
+// namedSearcher is implemented by a provider that can answer from a different
+// backend than the one it was configured with (the fallback chain), so the tool
+// output can name the source that actually served the query.
+type namedSearcher interface {
+	searchNamed(ctx context.Context, query string, limit int) ([]SearchResult, string, error)
+}
+
+// chainProvider runs its providers in order and returns the first answer. Every
+// search backend is best-effort — the keyless ones rate-limit by IP and can be
+// throttled for half an hour at a time — so one source turning into an error
+// should cost the agent nothing while another one is configured.
+type chainProvider struct {
+	providers []searchProvider
+}
+
+// Name reports the configured (primary) backend. A caller that needs to know
+// which source really answered asks searchNamed.
+func (c *chainProvider) Name() string { return c.providers[0].Name() }
+
+func (c *chainProvider) Search(ctx context.Context, query string, limit int) ([]SearchResult, error) {
+	res, _, err := c.searchNamed(ctx, query, limit)
+	return res, err
+}
+
+// searchNamed tries each provider in turn and reports the name of the one that
+// answered. An empty answer is not an error: the next source may still have
+// hits, and if none does the query is simply empty. An error only surfaces when
+// every source failed.
+func (c *chainProvider) searchNamed(ctx context.Context, query string, limit int) ([]SearchResult, string, error) {
+	var errs []string
+	answered, emptyServed := false, ""
+	for i, p := range c.providers {
+		res, err := p.Search(ctx, query, limit)
+		if err == nil {
+			if len(res) > 0 {
+				if i > 0 && len(errs) > 0 {
+					log.Printf("[web_search] served by fallback %s after: %s", p.Name(), strings.Join(errs, "; "))
+				}
+				return res, p.Name(), nil
+			}
+			answered = true
+			if emptyServed == "" {
+				emptyServed = p.Name()
+			}
+			continue
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", p.Name(), err))
+		log.Printf("[web_search] %s failed: %v", p.Name(), err)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if answered {
+		return nil, emptyServed, nil
+	}
+	return nil, "", fmt.Errorf("every configured search source failed (%s)", strings.Join(errs, "; "))
+}
+
 func webSearchRunner(prov searchProvider) func(context.Context, json.RawMessage, *ToolContext) (Result, error) {
 	return func(ctx context.Context, input json.RawMessage, _ *ToolContext) (Result, error) {
 		var in struct {
@@ -201,6 +303,12 @@ func webSearchRunner(prov searchProvider) func(context.Context, json.RawMessage,
 		if limit > 20 {
 			limit = 20
 		}
+		// A repeated query must not cost another request against a rate-limited
+		// endpoint: every agent on a task asks much the same thing minutes apart.
+		key := prov.Name() + "\x00" + query + "\x00" + strconv.Itoa(limit)
+		if results, served, ok := webSearchCache.get(key); ok {
+			return searchEnvelope(query, served, prov.Name(), results, true), nil
+		}
 		// Hard wall-clock cap so a slow/rate-limited backend can't hang the agent
 		// loop. A backend that runs a model call per search (deepseek) declares a
 		// longer cap of its own; plain HTTP backends keep the 30s default.
@@ -210,16 +318,141 @@ func webSearchRunner(prov searchProvider) func(context.Context, json.RawMessage,
 		}
 		cctx, cancel := context.WithTimeout(ctx, wall)
 		defer cancel()
-		results, err := prov.Search(cctx, query, limit)
+		served := prov.Name()
+		var results []SearchResult
+		var err error
+		if ns, ok := prov.(namedSearcher); ok {
+			results, served, err = ns.searchNamed(cctx, query, limit)
+		} else {
+			results, err = prov.Search(cctx, query, limit)
+		}
 		if err != nil {
+			log.Printf("[web_search] query %q failed on %s: %v", query, prov.Name(), err)
 			return Errorf(fmt.Sprintf("Error searching web via %s: %s", prov.Name(), err.Error())), nil
 		}
-		out, _ := json.MarshalIndent(map[string]any{
-			"backend": prov.Name(),
-			"query":   query,
-			"results": results,
-		}, "", "  ")
-		return Text(truncate(string(out), 50000)), nil
+		webSearchCache.put(key, results, served)
+		return searchEnvelope(query, served, prov.Name(), results, false), nil
+	}
+}
+
+// searchEnvelope renders the web_search tool output. "backend" names the source
+// that actually answered; configured_backend appears only when a fallback served
+// the query, and cached marks a replay of an earlier identical search.
+func searchEnvelope(query, served, configured string, results []SearchResult, cached bool) Result {
+	payload := map[string]any{
+		"backend": served,
+		"query":   query,
+		"results": results,
+	}
+	if served != configured {
+		payload["configured_backend"] = configured
+	}
+	if cached {
+		payload["cached"] = true
+	}
+	out, _ := json.MarshalIndent(payload, "", "  ")
+	return Text(truncate(string(out), 50000))
+}
+
+// ─── shared search state ─────────────────────────────────────────────────────
+//
+// One web_search tool is built per agent session, but the rate limit a keyless
+// backend applies is per IP — i.e. per process. So the throttle and the result
+// cache live in package-level state shared by every instance, not inside the
+// tool: three workers and a planner asking the same CVE question would otherwise
+// stampede the endpoint and then all fail together.
+
+// searchCache is a small TTL cache of finished searches, keyed by backend +
+// query + limit.
+type searchCache struct {
+	ttl   time.Duration
+	max   int
+	mu    sync.Mutex
+	items map[string]searchCacheItem
+	order []string // insertion order, oldest first, for eviction
+}
+
+type searchCacheItem struct {
+	results []SearchResult
+	served  string
+	at      time.Time
+}
+
+// webSearchCache keeps a repeated query off the wire for ten minutes. It is
+// process-wide on purpose (see above) and deliberately small.
+var webSearchCache = &searchCache{ttl: 10 * time.Minute, max: 256, items: map[string]searchCacheItem{}}
+
+func (c *searchCache) get(key string) ([]SearchResult, string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	it, ok := c.items[key]
+	if !ok {
+		return nil, "", false
+	}
+	if time.Since(it.at) > c.ttl {
+		delete(c.items, key)
+		return nil, "", false
+	}
+	return it.results, it.served, true
+}
+
+func (c *searchCache) put(key string, results []SearchResult, served string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.items[key]; !ok {
+		if len(c.order) >= c.max {
+			delete(c.items, c.order[0])
+			c.order = c.order[1:]
+		}
+		c.order = append(c.order, key)
+	}
+	c.items[key] = searchCacheItem{results: results, served: served, at: time.Now()}
+}
+
+// searchGate spaces requests to one endpoint process-wide. The keyless search
+// endpoints rate-limit by IP, and every agent in a session shares one address.
+type searchGate struct {
+	gap  time.Duration
+	mu   sync.Mutex
+	next time.Time
+}
+
+func (g *searchGate) wait(ctx context.Context) error {
+	if g == nil || g.gap <= 0 {
+		return nil
+	}
+	g.mu.Lock()
+	now := time.Now()
+	at := g.next
+	if at.Before(now) {
+		at = now
+	}
+	g.next = at.Add(g.gap)
+	g.mu.Unlock()
+	if d := time.Until(at); d > 0 {
+		return searchSleep(ctx, d)
+	}
+	return nil
+}
+
+// ddgsGate keeps DuckDuckGo requests a little apart. The endpoint starts
+// answering HTTP 202 — then a 403 HTML error page — once the IP's budget is
+// spent, so the burst is what costs the whole installation its search.
+var ddgsGate = &searchGate{gap: 1200 * time.Millisecond}
+
+// searchSleep waits d or until ctx is done. It is a variable so tests need not
+// sleep.
+var searchSleep = func(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 
@@ -228,43 +461,149 @@ func webSearchRunner(prov searchProvider) func(context.Context, json.RawMessage,
 // Python `ddgs` package) and parses results out of the returned markup. This is
 // an unofficial endpoint: DuckDuckGo rate-limits by IP and may change the markup,
 // so failures are surfaced as errors rather than treated as fatal.
+//
+// A throttled DuckDuckGo answers HTTP 202 or 429, and turns into a 403 HTML
+// error page once the budget is really gone; it can also serve that error page
+// under a 200, which parses to zero results. All three are retried a couple of
+// times before the search is declared failed.
+//
+// The request is a GET, not the form POST the page's own HTML form uses.
+// DuckDuckGo answers a POST from a non-browser client with HTTP 202 almost
+// every time — measured with identical headers, TLS and connection reuse:
+// POST → 202, GET → 200, repeatably, and the POST only starts working again
+// after a long cooldown. That single detail is why a few searches succeeded and
+// the great majority came back "rate-limited".
 
 const ddgsEndpoint = "https://html.duckduckgo.com/html/"
+
+const (
+	// ddgsAttempts is how many times one search is tried before it fails.
+	ddgsAttempts = 3
+	// ddgsMaxRetryWait caps one backoff, including a server Retry-After hint, so
+	// a throttled endpoint cannot eat the agent's whole 30s search budget.
+	ddgsMaxRetryWait = 8 * time.Second
+)
+
+// errDDGSEmpty marks a 200 that parsed to zero results: either the query has no
+// hits or the endpoint served its error page with a 200 status.
+var errDDGSEmpty = errors.New("DuckDuckGo returned no results")
 
 type ddgsProvider struct {
 	client   *http.Client
 	endpoint string
+	// attempts is the total number of tries for one search (0 = ddgsAttempts).
+	attempts int
+	// gate spaces requests against the endpoint (nil = ddgsGate).
+	gate *searchGate
 }
 
 func (p *ddgsProvider) Name() string { return "ddgs" }
 
 func (p *ddgsProvider) Search(ctx context.Context, query string, limit int) ([]SearchResult, error) {
-	form := url.Values{"q": {query}, "kl": {"wt-wt"}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
+	attempts := p.attempts
+	if attempts <= 0 {
+		attempts = ddgsAttempts
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	gate := p.gate
+	if gate == nil {
+		gate = ddgsGate
+	}
+	var lastErr error
+	for i := 1; i <= attempts; i++ {
+		if err := gate.wait(ctx); err != nil {
+			return nil, err
+		}
+		res, retryAfter, err := p.attempt(ctx, query, limit)
+		if err == nil && len(res) == 0 {
+			err = errDDGSEmpty
+		}
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+		if i == attempts || ctx.Err() != nil {
+			break
+		}
+		wait := ddgsBackoff(i)
+		if retryAfter > wait {
+			wait = retryAfter
+		}
+		if wait > ddgsMaxRetryWait {
+			wait = ddgsMaxRetryWait
+		}
+		if err := searchSleep(ctx, wait); err != nil {
+			break
+		}
+	}
+	if lastErr == errDDGSEmpty {
+		// Retried and still nothing: report an empty result, not a failure.
+		return nil, nil
+	}
+	return nil, lastErr
+}
+
+// ddgsBackoff is the wait before retry n+1: three quarters of a second, then
+// one and a half.
+func ddgsBackoff(retry int) time.Duration {
+	return time.Duration(retry) * 750 * time.Millisecond
+}
+
+// attempt performs one DuckDuckGo request. A non-zero retryAfter carries the
+// server's Retry-After hint when the response had one.
+func (p *ddgsProvider) attempt(ctx context.Context, query string, limit int) ([]SearchResult, time.Duration, error) {
+	form := url.Values{"q": {query}, "kl": {"wt-wt"}}
+	// GET, never POST — see the note on ddgsEndpoint.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.endpoint+"?"+form.Encode(), nil)
+	if err != nil {
+		return nil, 0, err
+	}
 	// A browser-like UA — the endpoint blocks obviously-automated clients.
 	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
 	req.Header.Set("Referer", "https://html.duckduckgo.com/")
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusTooManyRequests {
-		return nil, fmt.Errorf("DuckDuckGo is rate-limiting (HTTP %d); try again later or switch backend", resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("DuckDuckGo returned HTTP %d", resp.StatusCode)
+	switch {
+	case resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusTooManyRequests:
+		return nil, parseRetryAfter(resp.Header.Get("Retry-After")),
+			fmt.Errorf("DuckDuckGo is rate-limiting (HTTP %d)", resp.StatusCode)
+	case resp.StatusCode == http.StatusForbidden:
+		// Past the IP's budget DuckDuckGo answers with a 403 HTML error page
+		// rather than a 429, so treat it as throttling too.
+		return nil, parseRetryAfter(resp.Header.Get("Retry-After")),
+			fmt.Errorf("DuckDuckGo refused the request (HTTP 403)")
+	case resp.StatusCode != http.StatusOK:
+		return nil, 0, fmt.Errorf("DuckDuckGo returned HTTP %d", resp.StatusCode)
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
 	doc, err := html.Parse(strings.NewReader(string(body)))
 	if err != nil {
-		return nil, fmt.Errorf("could not parse DuckDuckGo response: %w", err)
+		return nil, 0, fmt.Errorf("could not parse DuckDuckGo response: %w", err)
 	}
-	return parseDDGS(doc, limit), nil
+	return parseDDGS(doc, limit), 0, nil
+}
+
+// parseRetryAfter reads a Retry-After header given as delta-seconds or as an
+// HTTP date. An absent or unparsable value yields 0.
+func parseRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 // parseDDGS walks the DuckDuckGo HTML result page. Each result carries a title
