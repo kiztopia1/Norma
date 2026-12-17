@@ -518,7 +518,17 @@ func TestDDGSZeroResultsIsNotAFailure(t *testing.T) {
 	}
 }
 
+// resetCooldown gives one test a clean process-wide cooldown table, so a failure
+// recorded by an earlier test does not reorder the next one's chain.
+func resetCooldown(t *testing.T) {
+	t.Helper()
+	old := searchCooldown
+	searchCooldown = &searchCooldownProvider{for_: 3 * time.Minute, down: map[string]time.Time{}}
+	t.Cleanup(func() { searchCooldown = old })
+}
+
 func TestChainFallsBackWhenPrimaryFails(t *testing.T) {
+	resetCooldown(t)
 	primary := &scriptedProvider{name: "ddgs", out: []struct {
 		results []SearchResult
 		err     error
@@ -542,6 +552,7 @@ func TestChainFallsBackWhenPrimaryFails(t *testing.T) {
 }
 
 func TestChainTreatsEmptyAnswerAsMissNotError(t *testing.T) {
+	resetCooldown(t)
 	primary := &scriptedProvider{name: "ddgs", out: []struct {
 		results []SearchResult
 		err     error
@@ -559,6 +570,7 @@ func TestChainTreatsEmptyAnswerAsMissNotError(t *testing.T) {
 }
 
 func TestChainEmptyEverywhereIsNoResults(t *testing.T) {
+	resetCooldown(t)
 	empty := func(name string) *scriptedProvider {
 		return &scriptedProvider{name: name, out: []struct {
 			results []SearchResult
@@ -576,6 +588,7 @@ func TestChainEmptyEverywhereIsNoResults(t *testing.T) {
 }
 
 func TestChainReportsEverySourceFailing(t *testing.T) {
+	resetCooldown(t)
 	boom := func(name string) *scriptedProvider {
 		return &scriptedProvider{name: name, out: []struct {
 			results []SearchResult
@@ -675,6 +688,7 @@ func TestWebSearchCachesRepeatedQuery(t *testing.T) {
 }
 
 func TestWebSearchOutputNamesFallbackSource(t *testing.T) {
+	resetCooldown(t)
 	webSearchCache = &searchCache{ttl: time.Minute, max: 8, items: map[string]searchCacheItem{}}
 	primary := &scriptedProvider{name: "ddgs", out: []struct {
 		results []SearchResult
@@ -780,5 +794,46 @@ func TestDDGSRequestIsGET(t *testing.T) {
 	}
 	if !strings.Contains(rawQuery, "kl=wt-wt") {
 		t.Errorf("the region hint should still be sent, got %q", rawQuery)
+	}
+}
+
+func TestChainSkipsACoolingDownSource(t *testing.T) {
+	resetCooldown(t)
+	primary := &scriptedProvider{name: "ddgs", out: []struct {
+		results []SearchResult
+		err     error
+	}{{err: errors.New("DuckDuckGo is rate-limiting (HTTP 202)")}}}
+	fallback := &scriptedProvider{name: "keenable", out: []struct {
+		results []SearchResult
+		err     error
+	}{{results: []SearchResult{{Title: "T", URL: "https://a.example", Position: 1}}}}}
+	c := &chainProvider{providers: []searchProvider{primary, fallback}}
+
+	// First search: the primary is tried and fails, the fallback answers.
+	if res, served, err := c.searchNamed(context.Background(), "q1", 5); err != nil || len(res) != 1 || served != "keenable" {
+		t.Fatalf("first search: %+v served=%q err=%v", res, served, err)
+	}
+	if primary.calls != 1 {
+		t.Fatalf("the primary should have been tried once, got %d", primary.calls)
+	}
+
+	// Second search: the primary is cooling down, so it is asked last — the
+	// fallback answers without touching it again.
+	if res, served, err := c.searchNamed(context.Background(), "q2", 5); err != nil || len(res) != 1 || served != "keenable" {
+		t.Fatalf("second search: %+v served=%q err=%v", res, served, err)
+	}
+	if primary.calls != 1 {
+		t.Errorf("a cooling-down primary must not be re-asked: calls=%d", primary.calls)
+	}
+
+	// The cooldown is not a ban: once it lapses the primary is tried first again.
+	searchCooldown.mu.Lock()
+	searchCooldown.down["ddgs"] = time.Now().Add(-time.Second)
+	searchCooldown.mu.Unlock()
+	if _, _, err := c.searchNamed(context.Background(), "q3", 5); err != nil {
+		t.Fatalf("third search: %v", err)
+	}
+	if primary.calls != 2 {
+		t.Errorf("the primary should be retried after the cooldown: calls=%d", primary.calls)
 	}
 }

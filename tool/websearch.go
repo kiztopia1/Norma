@@ -253,12 +253,18 @@ func (c *chainProvider) Search(ctx context.Context, query string, limit int) ([]
 // answered. An empty answer is not an error: the next source may still have
 // hits, and if none does the query is simply empty. An error only surfaces when
 // every source failed.
+//
+// A source that just failed is tried last for a few minutes (see
+// searchCooldown), so a throttled backend is not re-hammered by every search —
+// which both costs seconds per search and keeps the throttle alive.
 func (c *chainProvider) searchNamed(ctx context.Context, query string, limit int) ([]SearchResult, string, error) {
+	order := c.ordered()
 	var errs []string
 	answered, emptyServed := false, ""
-	for i, p := range c.providers {
+	for i, p := range order {
 		res, err := p.Search(ctx, query, limit)
 		if err == nil {
+			searchCooldown.ok(p.Name())
 			if len(res) > 0 {
 				if i > 0 && len(errs) > 0 {
 					log.Printf("[web_search] served by fallback %s after: %s", p.Name(), strings.Join(errs, "; "))
@@ -272,6 +278,7 @@ func (c *chainProvider) searchNamed(ctx context.Context, query string, limit int
 			continue
 		}
 		errs = append(errs, fmt.Sprintf("%s: %v", p.Name(), err))
+		searchCooldown.fail(p.Name())
 		log.Printf("[web_search] %s failed: %v", p.Name(), err)
 		if ctx.Err() != nil {
 			break
@@ -281,6 +288,61 @@ func (c *chainProvider) searchNamed(ctx context.Context, query string, limit int
 		return nil, emptyServed, nil
 	}
 	return nil, "", fmt.Errorf("every configured search source failed (%s)", strings.Join(errs, "; "))
+}
+
+// ordered puts the configured primary first unless it is cooling down, in which
+// case it goes last so the healthy sources are asked first.
+func (c *chainProvider) ordered() []searchProvider {
+	if len(c.providers) < 2 || !searchCooldown.isDown(c.providers[0].Name()) {
+		return c.providers
+	}
+	out := make([]searchProvider, 0, len(c.providers))
+	out = append(out, c.providers[1:]...)
+	return append(out, c.providers[0])
+}
+
+// searchCooldownProvider remembers, per backend, that it just failed. It is
+// process-wide because one web_search tool is built per agent session while the
+// throttle is per IP: the second worker should not pay for the first worker's
+// three retries.
+type searchCooldownProvider struct {
+	for_ time.Duration
+	mu   sync.Mutex
+	down map[string]time.Time
+}
+
+// searchCooldown holds a failing source out for this long. DuckDuckGo's
+// throttling lasts minutes at a time, so retrying it inside every search is
+// wasted work; a few minutes later it is tried again.
+var searchCooldown = &searchCooldownProvider{for_: 3 * time.Minute, down: map[string]time.Time{}}
+
+func (c *searchCooldownProvider) fail(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.down == nil {
+		c.down = map[string]time.Time{}
+	}
+	c.down[name] = time.Now().Add(c.for_)
+}
+
+func (c *searchCooldownProvider) ok(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.down, name)
+}
+
+func (c *searchCooldownProvider) isDown(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	until, ok := c.down[name]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(c.down, name)
+		return false
+	}
+	return true
 }
 
 func webSearchRunner(prov searchProvider) func(context.Context, json.RawMessage, *ToolContext) (Result, error) {
